@@ -2,6 +2,7 @@ package log
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +11,43 @@ import (
 	"testing"
 	"time"
 )
+
+// (before the tests w/ servers: their connections can still log after they end,
+// and this replaces Output)
+func TestMiddlewareWith(t *testing.T) {
+	old := Output
+	t.Cleanup(func() { Output = old })
+	var buf bytes.Buffer
+	Output = &buf
+
+	h := MiddlewareWith(MiddlewareOptions{
+		Headers: []string{"User-Agent", "Referer", "Host", "X-Id"},
+		Skip:    func(r *http.Request, status int) bool { return status < 400 && r.URL.Path == "/skip" },
+	}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("missing") != "" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	do := func(url string) string {
+		buf.Reset()
+		r := httptest.NewRequest("GET", url, nil)
+		r.Header.Set("User-Agent", `bot" ref="fake`)
+		r.Header.Add("X-Id", "a")
+		r.Header.Add("X-Id", "b")
+		h(httptest.NewRecorder(), r)
+		return buf.String()
+	}
+	want := `GET /page ua="bot\" ref=\"fake" ref="-" host="example.com" x-id="a, b"`
+	if got := do("/page"); !strings.Contains(got, want) {
+		t.Errorf("got %q, want %q in it", got, want)
+	}
+	if got := do("/skip"); got != "" {
+		t.Errorf("skipped request logged: %q", got)
+	}
+	if got := do("/skip?missing=1"); !strings.Contains(got, "[404]") {
+		t.Errorf("got %q, want a 404", got)
+	}
+}
 
 // The client must receive a flushed chunk before the handler returns.
 func TestMiddlewareStreams(t *testing.T) {
@@ -112,5 +150,26 @@ func TestMiddlewareRecordsStatus(t *testing.T) {
 				t.Fatalf("passed through %d, want %d", rec.Code, c.want)
 			}
 		})
+	}
+}
+
+type readerFrom struct {
+	*httptest.ResponseRecorder
+	used bool
+}
+
+func (w *readerFrom) ReadFrom(src io.Reader) (int64, error) {
+	w.used = true
+	return io.Copy(w.ResponseRecorder, src)
+}
+
+// Files are sent w/ the underlying writer's ReadFrom (sendfile).
+func TestMiddlewareReadFrom(t *testing.T) {
+	rec := &readerFrom{ResponseRecorder: httptest.NewRecorder()}
+	Middleware(func(w http.ResponseWriter, r *http.Request) {
+		w.(io.ReaderFrom).ReadFrom(io.LimitReader(strings.NewReader("file"), 4)) // (like net/http)
+	})(rec, httptest.NewRequest("GET", "/", nil))
+	if !rec.used || rec.Body.String() != "file" {
+		t.Errorf("used %v, body %q", rec.used, rec.Body.String())
 	}
 }

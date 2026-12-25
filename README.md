@@ -103,6 +103,15 @@ func main() {
 }
 ```
 
+`log.MiddlewareWith` adds request headers to each line, and can leave requests out:
+
+```go
+log.MiddlewareWith(log.MiddlewareOptions{
+  Headers: []string{"User-Agent", "Referer"}, // ... GET /ping ua="curl/8.7.1" ref="-"
+  Skip: func(r *http.Request, status int) bool { return status < 400 },
+}, handler)
+```
+
 ## Templates
 
 ```go

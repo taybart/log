@@ -3,6 +3,7 @@ package log
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -271,6 +272,14 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// ReadFrom implements io.ReaderFrom, so sending a file can still use sendfile.
+func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return io.Copy(w.ResponseWriter, src)
+}
+
 // Flush implements http.Flusher for code that type-asserts directly.
 func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
@@ -301,6 +310,22 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // Middleware logs each request's status, remote address, duration, method and path.
 // The response is passed through unbuffered, so streaming and upgrades work.
 func Middleware(next http.HandlerFunc) http.HandlerFunc {
+	return MiddlewareWith(MiddlewareOptions{}, next)
+}
+
+// MiddlewareOptions configure MiddlewareWith.
+type MiddlewareOptions struct {
+	// Headers are request headers to add to each line, as name="value" ("-" if
+	// the request doesn't have it). User-Agent and Referer are shortened to ua
+	// and ref.
+	Headers []string
+	// Skip leaves a request out of the log if it returns true (nil logs
+	// everything). It's called after the response, with its status.
+	Skip func(r *http.Request, status int) bool
+}
+
+// MiddlewareWith is Middleware with options.
+func MiddlewareWith(opts MiddlewareOptions, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w}
@@ -316,6 +341,9 @@ func Middleware(next http.HandlerFunc) http.HandlerFunc {
 				statusCode = http.StatusOK
 			}
 		}
+		if opts.Skip != nil && opts.Skip(r, statusCode) {
+			return
+		}
 		codeLabel := fmt.Sprintf("[%d]", statusCode)
 		l := getlabel(Blue, codeLabel)
 		if statusCode >= 400 {
@@ -329,10 +357,33 @@ func Middleware(next http.HandlerFunc) http.HandlerFunc {
 			ip,
 			time.Since(start),
 			r.Method,
-			r.URL.Path,
+			r.URL.Path+headerFields(r, opts.Headers),
 			Reset)
 		log(o)
 	}
+}
+
+// headerFields formats r's headers for a log line, with a leading space. The
+// values are quoted, so a client can't fake other fields with them.
+func headerFields(r *http.Request, names []string) string {
+	var b strings.Builder
+	for _, name := range names {
+		value := strings.Join(r.Header.Values(name), ", ")
+		label := strings.ToLower(name)
+		switch label {
+		case "user-agent":
+			label = "ua"
+		case "referer":
+			label = "ref"
+		case "host":
+			value = r.Host // (net/http takes it out of the headers)
+		}
+		if value == "" {
+			value = "-"
+		}
+		fmt.Fprintf(&b, " %s=%q", label, value)
+	}
+	return b.String()
 }
 
 func getlabel(color, label string) string {
