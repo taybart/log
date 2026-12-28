@@ -3,125 +3,116 @@ package log
 import (
 	"bytes"
 	"errors"
-	"fmt"
-	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestTrace(t *testing.T) {
-	toutput(t, TRACE, "\033[0;37m[TRACE]\033[0;0m")
+func captureLog(t *testing.T, threshold Level) *bytes.Buffer {
+	t.Helper()
+	oldOutput, oldLevel, oldTimeFmt := Output, level, timeFmt
+	oldPlain, oldNoTime, oldColors := plain, noTime, useColors
+	t.Cleanup(func() {
+		Output, level, timeFmt = oldOutput, oldLevel, oldTimeFmt
+		plain, noTime, useColors = oldPlain, oldNoTime, oldColors
+	})
+
+	var buf bytes.Buffer
+	SetOutputWriter(&buf)
+	SetLevel(threshold)
+	SetFancy()
+	UseColors(true)
+	SetTimeFmt("TIME") // A literal layout keeps assertions independent of the clock.
+	return &buf
 }
-func TestVerbose(t *testing.T) {
-	toutput(t, VERBOSE, "\033[0;35m[VERBOSE]\033[0;0m")
+
+func TestLevelOutput(t *testing.T) {
+	tests := []struct {
+		name  string
+		level Level
+		write func(...interface{})
+		label string
+	}{
+		{"TRACE", TRACE, Traceln, "\033[0;37m[TRACE]\033[0;0m"},
+		{"VERBOSE", VERBOSE, Verboseln, "\033[0;35m[VERBOSE]\033[0;0m"},
+		{"DEBUG", DEBUG, Debugln, "\033[0;34m[DEBUG]\033[0;0m"},
+		{"INFO", INFO, Infoln, "\033[0;32m[INFO]\033[0;0m"},
+		{"TEST", TEST, Testln, "\033[0;32m[TEST]\033[0;0m"},
+		{"WARN", WARN, Warnln, "\033[0;33m[WARN]\033[0;0m"},
+		{"ERROR", ERROR, Errorln, "\033[0;31m[ERROR]\033[0;0m"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			buf := captureLog(t, test.level)
+			test.write("test")
+			want := "TIME " + test.label + " test\n"
+			if got := buf.String(); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
 }
-func TestDebug(t *testing.T) {
-	toutput(t, DEBUG, "\033[0;34m[DEBUG]\033[0;0m")
+
+func TestLevelFiltering(t *testing.T) {
+	buf := captureLog(t, WARN)
+	UseColors(false)
+	SetNoTime()
+	Infoln("hidden")
+	Infof("also hidden")
+	Warnln("visible")
+	Errorf("still visible")
+	if got, want := buf.String(), "[WARN] visible\n[ERROR] still visible"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
 }
-func TestInfo(t *testing.T) {
-	toutput(t, INFO, "\033[0;32m[INFO]\033[0;0m")
-}
-func TestTest(t *testing.T) {
-	toutput(t, TEST, "\033[0;32m[TEST]\033[0;0m")
-}
-func TestWarn(t *testing.T) {
-	toutput(t, WARN, "\033[0;33m[WARN]\033[0;0m")
-}
-func TestError(t *testing.T) {
-	toutput(t, ERROR, "\033[0;31m[ERROR]\033[0;0m")
-}
+
 func TestFatal(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Errorf("logger did not die")
-		}
-	}()
-	toutput(t, FATAL, "\033[0;31m[FATAL]\033[0;0m")
+	// Fatal calls os.Exit, so only the child process can exercise it.
+	if os.Getenv("LOG_TEST_FATAL_CHILD") == "1" {
+		captureLog(t, FATAL)
+		SetOutputWriter(os.Stdout)
+		Fatal("test")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFatal$")
+	cmd.Env = append(os.Environ(), "LOG_TEST_FATAL_CHILD=1")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected exit code 1, got %v with output %q", err, output)
+	}
+	want := "TIME \033[0;31m[FATAL]\033[0;0m test\n"
+	if !strings.HasPrefix(string(output), want) || !strings.Contains(string(output), "log_test.go: ") {
+		t.Fatalf("unexpected fatal output %q", output)
+	}
 }
+
 func TestNone(t *testing.T) {
-	toutput(t, NONE, "")
-}
-
-func toutput(t *testing.T, level Level, label string) {
-	stdo := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-	oc := make(chan string)
-
-	SetLevel(level)
-	SetOutputWriter(w)
-	go func() {
-		var buf bytes.Buffer
-		_, err := io.Copy(&buf, r)
-		if err != nil {
-			t.Error(err)
-		}
-		oc <- buf.String()
-	}()
-	switch level {
-	case TRACE:
-		Traceln("test")
-	case VERBOSE:
-		Verboseln("test")
-	case DEBUG:
-		Debugln("test")
-	case INFO:
-		Infoln("test")
-	case TEST:
-		Testln("test")
-	case WARN:
-		Warnln("test")
-	case ERROR:
-		Errorln("test")
-	case FATAL:
-		Fatalln("test")
-	case NONE:
-		Fatalln("test")
-	}
-	err := w.Close()
-	if err != nil {
-		t.Error(err)
-	}
-	output := <-oc
-	os.Stdout = stdo
-	str := fmt.Sprintf("%v %v test\n", time.Now().Format("2006-01-02 15:04:05"), label)
-	if level == NONE {
-		if output != "" {
-			t.Errorf("expected no output, got: %v", output)
-		}
-	} else if strings.Compare(str, output) != 0 {
-		t.Errorf("\n%v != \n%v\n", []byte(str), []byte(strings.Trim(output, "\n")))
+	buf := captureLog(t, NONE)
+	Fatalln("test")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output, got %q", buf.String())
 	}
 }
 
 func TestFileOutput(t *testing.T) {
-	testlog := "./test.txt"
-	// cleanup
-	defer func() {
-		if err := os.Remove(testlog); err != nil {
-			t.Errorf("could not remove test file: %s", err)
-		}
-	}()
-
-	if err := os.Remove(testlog); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			t.Error(err)
-		}
+	captureLog(t, INFO)
+	testlog := filepath.Join(t.TempDir(), "test.txt")
+	if err := SetOutput(testlog); err != nil {
+		t.Fatal(err)
 	}
-	// prep logger
-	SetOutput(testlog)
 	SetPlain()
-	SetLevel(INFO) // level must be set because other tests set it
-
-	// test
 	Infof("test")
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	// check contents
 	b, err := os.ReadFile(testlog)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 	if string(b) != "test" {
 		t.Errorf("expected file to contain log contents, got: %s", b)
@@ -130,12 +121,8 @@ func TestFileOutput(t *testing.T) {
 
 // brackets in the message are kept, and Error(...) formats like Errorln(...)
 func TestKeepsBrackets(t *testing.T) {
-	var buf bytes.Buffer
-	SetOutputWriter(&buf)
-	defer SetOutputWriter(os.Stdout)
-	SetLevel(ERROR)
+	buf := captureLog(t, ERROR)
 	UseColors(false)
-	defer UseColors(true)
 	SetNoTime()
 
 	Error(errors.New("usage: x [a|b] <c> [count]"))
