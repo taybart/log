@@ -68,6 +68,38 @@ func main() {
 }
 ```
 
+## Output plugins
+
+A plugin can implement `io.Writer` and receive each formatted log message. This
+writer adds a prefix before forwarding the message to the original output.
+
+```go
+package main
+
+import (
+	"io"
+
+	"github.com/taybart/log"
+)
+
+type prefixWriter struct{ out io.Writer }
+
+func (w prefixWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(w.out, "[worker] "); err != nil {
+		return 0, err
+	}
+	return w.out.Write(p)
+}
+
+func main() {
+	log.SetOutputWriter(prefixWriter{log.Output})
+	log.Info("ready")
+}
+```
+
+Use `io.MultiWriter(log.Output, plugin)` to send the same message to both
+destinations. Calling the logger inside `Write` would call the plugin again.
+
 ## HTTP logging
 
 ```go
